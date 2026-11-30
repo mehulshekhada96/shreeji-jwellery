@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { FaDatabase, FaCheckCircle, FaFileExcel, FaTimes, FaTrash } from 'react-icons/fa';
 import { isGenuineCompanyName, normalizeCanonicalCompanyName } from '../lib/companyNameUtils';
+import { extractSnapdealItems, extractSnapdealCompany } from '../utils/snapdealInventoryParser';
 
 export default function SnapdealSort({
   allowed,
@@ -23,223 +24,6 @@ export default function SnapdealSort({
   const [selectedSnapdealCsvFile, setSelectedSnapdealCsvFile] = useState(null);
   const [hasCsvFile, setHasCsvFile] = useState(false);
   const [showManualCsv, setShowManualCsv] = useState(false);
-
-  function extractSnapdealSKU(lines, i, originMap = null) {
-    const checkOrigin = (raw) => {
-      if (!originMap || originMap.size === 0 || !raw) return null;
-      const clean = raw.replace(/^[:|,]+|[:|,]+$/g, '').trim().toLowerCase();
-      if (originMap.has(clean)) return raw.replace(/^[:|,]+|[:|,]+$/g, '').trim();
-      const norm = clean.replace(/\s+/g, ' ');
-      if (originMap.has(norm)) return raw.replace(/^[:|,]+|[:|,]+$/g, '').trim();
-      return null;
-    };
-
-    // 1. Check for "SKU CODE: <SKU>" (common in tax invoices and combined Type 2 pages)
-    for (const line of lines) {
-      const match = line.match(/SKU\s*CODE\s*:\s*(.+)$/i);
-      if (match && match[1]) {
-        let val = match[1].split(/\b(?:COLOR|PACK|ORDER|HSN|SUBORDER|SIZE|QTY|RATE)\b/i)[0];
-        val = val.replace(/^[:|,]+|[:|,]+$/g, '').trim();
-        if (val) {
-          if (originMap && originMap.size > 0) {
-            const matched = checkOrigin(val);
-            if (matched) return matched;
-            const tokens = val.split(/\s+/).filter(Boolean);
-            let testSku = '';
-            for (let t = 0; t < tokens.length; t++) {
-              testSku = t === 0 ? tokens[0] : `${testSku} ${tokens[t]}`;
-              const tokenMatched = checkOrigin(testSku);
-              if (tokenMatched) return testSku;
-            }
-          }
-          return val;
-        }
-      }
-    }
-
-    // 2. Search for a line containing '|' (used in both SUBORDER CODE and PRODUCT NAME tables on shipping labels, skipping header rows)
-    const pipeLineIndex = lines.findIndex(line =>
-      line.includes('|') && !/PRODUCT\s+NAME|SUBORDER\s+CODE/i.test(line.slice(line.indexOf('|') + 1))
-    );
-    if (pipeLineIndex > -1) {
-      const line = lines[pipeLineIndex];
-      const afterPipe = line.slice(line.indexOf('|') + 1).trim();
-
-      let candidate = '';
-      if (afterPipe.length > 0) {
-        candidate = afterPipe;
-      } else if (pipeLineIndex + 1 < lines.length) {
-        candidate = lines[pipeLineIndex + 1]?.trim() || '';
-      }
-
-      if (candidate) {
-        const tokens = candidate.split(/\s+/).filter(Boolean);
-
-        // If we have an originMap, check if any prefix of tokens matches a known master SKU
-        if (originMap && originMap.size > 0) {
-          let testSku = '';
-          for (let t = 0; t < Math.min(tokens.length, 6); t++) {
-            testSku = t === 0 ? tokens[0] : `${testSku} ${tokens[t]}`;
-            const matched = checkOrigin(testSku);
-            if (matched) return testSku;
-          }
-        }
-
-        // Remove trailing quantity digit: e.g. "DOUBLE MOR ER 1" -> "DOUBLE MOR ER", "el_1101 1" -> "el_1101"
-        const withoutQty = candidate.replace(/\s+\d+\s*$/, '').trim();
-        if (withoutQty) {
-          const partsByDoubleSpace = withoutQty.split(/\s{2,}/);
-          if (partsByDoubleSpace[0]) {
-            const cleanPart = partsByDoubleSpace[0].replace(/^[:|,]+|[:|,]+$/g, '').trim();
-            if (cleanPart) return cleanPart;
-          }
-          return withoutQty.replace(/^[:|,]+|[:|,]+$/g, '').trim();
-        }
-
-        const cleanFirstToken = (tokens[0] || '').replace(/^[:|,]+|[:|,]+$/g, '').trim();
-        if (cleanFirstToken) return cleanFirstToken;
-      }
-    }
-
-    // 3. Fallback: Check lines after SUBORDER CODE or PRODUCT NAME header
-    const headerIndex = lines.findIndex(line =>
-      /SUBORDER\s+CODE|PRODUCT\s+NAME/i.test(line)
-    );
-    if (headerIndex > -1) {
-      for (let j = headerIndex + 1; j < Math.min(headerIndex + 5, lines.length); j++) {
-        const row = lines[j]?.trim();
-        if (!row || /^(?:QUANTITY|SELLER|GSTIN|PRICE|TOTAL|MRP|ITEM|CASH|AMOUNT)/i.test(row)) continue;
-
-        const tokens = row.split(/\s+/).filter(Boolean);
-        if (originMap && originMap.size > 0) {
-          let testSku = '';
-          for (let t = 0; t < Math.min(tokens.length, 6); t++) {
-            testSku = t === 0 ? tokens[0] : `${testSku} ${tokens[t]}`;
-            const matched = checkOrigin(testSku);
-            if (matched) return testSku;
-          }
-        }
-
-        const cleanRow = row.replace(/\s+\d+\s*$/, '').trim();
-        const parts = cleanRow.split(/\s{2,}/);
-        if (parts[0] && !parts[0].includes(':') && parts[0].length > 1) {
-          const firstPart = parts[0].replace(/^[:|,]+|[:|,]+$/g, '').trim();
-          if (firstPart) return firstPart;
-        }
-
-        if (tokens[0] && !tokens[0].includes(':') && tokens[0].length > 1) {
-          return tokens[0].replace(/^[:|,]+|[:|,]+$/g, '').trim();
-        }
-      }
-    }
-
-    return `Page_${i}`;
-  }
-
-  function extractSnapdealQuantity(lines, pageText = '') {
-    // 1. Check for "TOTAL ITEMS <n>" in header block (present on all Snapdeal shipping labels)
-    const totalItemsMatch = (pageText || lines.join(' ')).match(/TOTAL\s*ITEMS\s*(\d+)/i);
-    if (totalItemsMatch) {
-      const q = parseInt(totalItemsMatch[1], 10);
-      if (!Number.isNaN(q) && q > 0) return q;
-    }
-
-    // 2. Check the table row (the quantity is the last integer column in the product table)
-    const pipeLineIndex = lines.findIndex(line => line.includes('|'));
-    if (pipeLineIndex > -1) {
-      for (let j = pipeLineIndex; j < Math.min(pipeLineIndex + 3, lines.length); j++) {
-        const line = lines[j]?.trim();
-        const endNumMatch = line?.match(/\s+(\d+)\s*$/);
-        if (endNumMatch) {
-          const q = parseInt(endNumMatch[1], 10);
-          if (!Number.isNaN(q) && q > 0 && q < 1000) return q;
-        }
-      }
-    }
-
-    // 3. Fallback: every shipping label has at least 1 item
-    return 1;
-  }
-
-  function extractSnapdealCompany(lines, pageText = '') {
-    const cleanName = (name) => {
-      if (!name) return null;
-      let s = name.replace(/^[:|,\-\s]+|[:|,\-\s]+$/g, '').trim();
-      if (!isGenuineCompanyName(s)) return null;
-      return normalizeCanonicalCompanyName(s);
-    };
-
-    // 1. Table row with SELLER and GSTIN:
-    // e.g. "el_1002_b NYALKARAN COSMO  24CPHPD1557F3Z6 1"
-    for (const line of lines) {
-      const gstinMatch = line.match(/(.+?)\s+([0-9]{2}[A-Z0-9]{13})\b/i);
-      if (gstinMatch) {
-        const beforeGstin = gstinMatch[1].trim();
-        const parts = beforeGstin.split(/\s{2,}/);
-        if (parts.length > 1) {
-          const candidate = cleanName(parts[parts.length - 1]);
-          if (candidate) return candidate;
-        }
-        const pipeIdx = beforeGstin.lastIndexOf('|');
-        const textAfterPipe = pipeIdx > -1 ? beforeGstin.slice(pipeIdx + 1).trim() : beforeGstin;
-        const tokens = textAfterPipe.split(/\s+/).filter(Boolean);
-        if (tokens.length >= 2) {
-          const companyTokens = tokens.slice(1).join(' ');
-          const candidate = cleanName(companyTokens);
-          if (candidate) return candidate;
-        }
-      }
-    }
-
-    // 2. Line immediately following "SELLER ADDRESS"
-    const sellerAddrIndex = lines.findIndex(l => /SELLER\s+ADDRESS/i.test(l));
-    if (sellerAddrIndex > -1) {
-      for (let j = sellerAddrIndex + 1; j < Math.min(sellerAddrIndex + 3, lines.length); j++) {
-        const candidate = cleanName(lines[j]);
-        if (candidate && !/PLOT|SHOP|FLAT|ROOM|BLOCK|BUILDING|NEAR|ROAD|STREET|SURAT|AHMEDABAD|DELHI|MUMBAI|PIN/i.test(candidate)) {
-          return candidate;
-        }
-      }
-    }
-
-    // 3. Tax Invoice "For <COMPANY>" or "SELLER BUYER"
-    for (const line of lines) {
-      const forMatch = line.match(/^For\s+([A-Za-z0-9\s.,'&_-]+?)(?:\s+Authorised|\s*$)/i);
-      if (forMatch) {
-        const candidate = cleanName(forMatch[1]);
-        if (candidate) return candidate;
-      }
-    }
-    const sellerBuyerIndex = lines.findIndex(l => /SELLER\s+BUYER/i.test(l));
-    if (sellerBuyerIndex > -1) {
-      const candidate = cleanName(lines[sellerBuyerIndex + 1]);
-      if (candidate) return candidate;
-    }
-
-    // 4. Return Address / Return to / Ship from
-    const returnMarkerIndex = lines.findIndex(line =>
-      /if undelivered|return address|return to|ship from/i.test(line)
-    );
-    if (returnMarkerIndex > -1) {
-      for (let j = returnMarkerIndex + 1; j < Math.min(returnMarkerIndex + 4, lines.length); j++) {
-        const candidate = cleanName(lines[j]?.split(',')[0]);
-        if (candidate && !/^\d+$/.test(candidate)) {
-          return candidate;
-        }
-      }
-    }
-
-    // 5. Fallback: Check pageText for canonical brand indicators
-    const fullTextUpper = (pageText || lines.join(' ')).toUpperCase();
-    if (/CHINTAN\s+LALLUBHAI|DHANKECHA|ZXRIZ|ZXIRZ/i.test(fullTextUpper)) {
-      return 'ZXRIZ';
-    }
-    if (/NORDIC\s+CREATION/i.test(fullTextUpper)) {
-      return 'NORDIC CREATION';
-    }
-
-    return 'Unknown Company';
-  }
 
   const handleSnapdealSubmit = async (event) => {
     event.preventDefault();
@@ -328,9 +112,20 @@ export default function SnapdealSort({
           continue;
         }
 
-        const sku = extractSnapdealSKU(lines, i, originMap);
-        const qty = extractSnapdealQuantity(lines, pageText);
+        const items = extractSnapdealItems(lines, pageText, i, originMap);
+        const totalQty = items.reduce((sum, it) => sum + (it.qty || 1), 0);
+        const isCombo = (totalQty > 1 || items.length > 1);
         const company = extractSnapdealCompany(lines, pageText) || 'Zzzzz';
+
+        let primarySku = '';
+        if (items.length === 1) {
+          primarySku = items[0].sku;
+        } else if (items.length > 1) {
+          const uniqueSkus = Array.from(new Set(items.map(it => it.sku))).sort((a, b) => a.localeCompare(b));
+          primarySku = uniqueSkus.join(', ');
+        } else {
+          primarySku = `Page_${i}`;
+        }
 
         // Pure invoice page has TAX INVOICE but does not have shipping label keywords
         const hasInvoice = /TAX\s+INVOICE/i.test(pageText);
@@ -345,15 +140,39 @@ export default function SnapdealSort({
         }
 
         let originName = 'Unknown Origin';
-        const cleanSku = String(sku || '').trim().toLowerCase();
-        const normSku = cleanSku.replace(/\s+/g, ' ');
-        if (originMap.has(cleanSku)) {
-          originName = originMap.get(cleanSku) || originName;
-        } else if (originMap.has(normSku)) {
-          originName = originMap.get(normSku) || originName;
+        if (originMap && originMap.size > 0) {
+          const itemOrigins = [];
+          for (const it of items) {
+            const cleanSku = String(it.sku || '').trim().toLowerCase();
+            const normSku = cleanSku.replace(/\s+/g, ' ');
+            let itemOrigin = 'Unknown Origin';
+            if (originMap.has(cleanSku)) {
+              itemOrigin = originMap.get(cleanSku);
+            } else if (originMap.has(normSku)) {
+              itemOrigin = originMap.get(normSku);
+            }
+            it.origin = itemOrigin;
+            itemOrigins.push(itemOrigin);
+          }
+
+          if (itemOrigins.length > 0) {
+            const knownOrigins = itemOrigins.filter(o => o !== 'Unknown Origin');
+            const originsToUse = knownOrigins.length > 0 ? knownOrigins : itemOrigins;
+            const uniqueOrigins = Array.from(new Set(originsToUse)).sort((a, b) => a.localeCompare(b));
+            originName = uniqueOrigins.join(' + ');
+          }
         }
 
-        pageData.push({ pageNumber: i, sku, qty, originName, company });
+        pageData.push({
+          pageNumber: i,
+          items,
+          sku: primarySku,
+          primarySku,
+          qty: totalQty,
+          isCombo,
+          originName,
+          company
+        });
       }
 
       const UNKNOWN_ORIGIN = 'Unknown Origin';
@@ -361,42 +180,57 @@ export default function SnapdealSort({
       const hasValidCsv = Boolean(csvData && csvData.length > 0);
 
       pageData.sort((a, b) => {
+        // Priority 0: Single orders (!isCombo) FIRST
+        // Priority 1: Multi/Combo orders (isCombo) LAST
+        const pA = a.isCombo ? 1 : 0;
+        const pB = b.isCombo ? 1 : 0;
+        if (pA !== pB) return pA - pB;
+
         if (hasValidCsv) {
           // 1) Known origins first, Unknown Origin last
           const aUnknown = isUnknown(a.originName);
           const bUnknown = isUnknown(b.originName);
-          if (aUnknown !== bUnknown) return aUnknown ? 1 : -1; // known first (a unknown → a after b)
+          if (aUnknown !== bUnknown) return aUnknown ? 1 : -1; // known first
 
           // 2) Both Unknown Origin: sort by SKU
           if (aUnknown && bUnknown) {
-            return (a.sku || '').localeCompare(b.sku || '');
+            return (a.primarySku || '').localeCompare(b.primarySku || '');
           }
 
-          // 3) Both known: sort by origin name, then qty, then company
+          // 3) Both known: sort by origin name, then SKU, then company
           if (a.originName !== b.originName) return a.originName.localeCompare(b.originName);
+          if (a.primarySku !== b.primarySku) return (a.primarySku || '').localeCompare(b.primarySku || '');
           if (a.qty !== b.qty) return a.qty - b.qty;
           return (a.company || '').localeCompare(b.company || '');
         } else {
-          // No CSV: sort by quantity, then SKU, then company
+          // No CSV: sort by SKU, then quantity, then company
+          if (a.primarySku !== b.primarySku) return (a.primarySku || '').localeCompare(b.primarySku || '');
           if (a.qty !== b.qty) return a.qty - b.qty;
-          if (a.sku !== b.sku) return a.sku.localeCompare(b.sku);
           return (a.company || '').localeCompare(b.company || '');
         }
       });
 
       // Track first occurrence of each origin (with CSV) or SKU (no CSV) to show total qty badge
-      const firstOriginIndex = {};
-      const originTotalQty = {};
-      const firstSkuIndex = {};
-      const skuTotalQty = {};
+      // IMPORTANT: Multi orders are strictly excluded from single order counts as requested by the user
+      const singleFirstOriginIndex = {};
+      const singleOriginTotalQty = {};
+      const singleFirstSkuIndex = {};
+      const singleSkuTotalQty = {};
 
       pageData.forEach((page, i) => {
-        if (hasValidCsv) {
-          if (firstOriginIndex[page.originName] === undefined) firstOriginIndex[page.originName] = i;
-          originTotalQty[page.originName] = (originTotalQty[page.originName] || 0) + (page.qty || 0);
-        } else {
-          if (firstSkuIndex[page.sku || ''] === undefined) firstSkuIndex[page.sku || ''] = i;
-          skuTotalQty[page.sku || ''] = (skuTotalQty[page.sku || ''] || 0) + (page.qty || 0);
+        if (!page.isCombo) {
+          if (hasValidCsv) {
+            if (singleFirstOriginIndex[page.originName] === undefined) {
+              singleFirstOriginIndex[page.originName] = i;
+            }
+            singleOriginTotalQty[page.originName] = (singleOriginTotalQty[page.originName] || 0) + (page.qty || 0);
+          } else {
+            const skuKey = page.primarySku || '';
+            if (singleFirstSkuIndex[skuKey] === undefined) {
+              singleFirstSkuIndex[skuKey] = i;
+            }
+            singleSkuTotalQty[skuKey] = (singleSkuTotalQty[skuKey] || 0) + (page.qty || 0);
+          }
         }
       });
 
@@ -429,7 +263,7 @@ export default function SnapdealSort({
           if (item.str && Number(item.str) === pageInfo.pageNumber) {
             continue;
           }
-          if (item.transform?.length >= 6 && item.transform[4] < cropWidth) {
+          if (item.transform?.length >= 6 && item.transform[4] < cropWidth && item.str.trim().length > 0) {
             minY = Math.min(minY, item.transform[5]);
           }
         }
@@ -444,30 +278,46 @@ export default function SnapdealSort({
 
         const labelText = hasValidCsv
           ? `Origin: ${pageInfo.originName}`
-          : `SKU: ${pageInfo.sku} | Qty: ${pageInfo.qty}`;
+          : `SKU: ${pageInfo.primarySku} | Qty: ${pageInfo.qty}`;
         const textY = isCombinedPage ? cropBottom + 10 : 10;
+
+        let badgeText = null;
+        if (!pageInfo.isCombo) {
+          const isFirstOfOrigin = hasValidCsv && singleFirstOriginIndex[pageInfo.originName] === i && pageInfo.originName !== 'Unknown Origin';
+          const isFirstOfSku = !hasValidCsv && singleFirstSkuIndex[pageInfo.primarySku || ''] === i;
+          const totalQty = isFirstOfOrigin
+            ? singleOriginTotalQty[pageInfo.originName]
+            : isFirstOfSku
+              ? singleSkuTotalQty[pageInfo.primarySku || '']
+              : null;
+          if (totalQty != null) {
+            badgeText = `Total Qty: ${totalQty}`;
+          }
+        } else {
+          // For multi/combo orders, stamp that order's total item quantity
+          badgeText = `Total Qty: ${pageInfo.qty}`;
+        }
+
+        let labelFontSize = 14;
+        const reservedBadgeWidth = badgeText ? (font.widthOfTextAtSize(badgeText, 14) + 25) : 10;
+        const maxLabelWidth = cropWidth - reservedBadgeWidth - 15;
+        while (font.widthOfTextAtSize(labelText, labelFontSize) > maxLabelWidth && labelFontSize > 8) {
+          labelFontSize -= 0.5;
+        }
+
         copied.drawText(labelText, {
           x: 10,
           y: textY,
-          size: 14,
+          size: labelFontSize,
           font,
           color: rgb(0, 0, 0),
         });
 
-        // On first page of each origin (with CSV) or each SKU (no CSV), show total qty badge
-        const isFirstOfOrigin = hasValidCsv && firstOriginIndex[pageInfo.originName] === i && pageInfo.originName !== 'Unknown Origin';
-        const isFirstOfSku = !hasValidCsv && firstSkuIndex[pageInfo.sku || ''] === i;
-        const totalQty = isFirstOfOrigin
-          ? originTotalQty[pageInfo.originName]
-          : isFirstOfSku
-            ? skuTotalQty[pageInfo.sku || '']
-            : null;
-        if (totalQty != null) {
-          const totalText = `Total Qty: ${totalQty}`;
-          const totalWidth = font.widthOfTextAtSize(totalText, 14);
-          copied.drawText(totalText, {
+        if (badgeText) {
+          const totalWidth = font.widthOfTextAtSize(badgeText, 14);
+          copied.drawText(badgeText, {
             x: cropWidth - totalWidth - 20,
-            y: cropBottom + 10,
+            y: textY,
             size: 14,
             font,
             color: rgb(0, 0, 1),
