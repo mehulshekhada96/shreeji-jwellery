@@ -270,6 +270,22 @@ test('Suite 8: Multi-Item Snapdeal Page Extraction', async (t) => {
     assert.deepEqual(items[1], { sku: 'EL_1130', qty: 1 });
   });
 
+  await t.test('cleans trailing tax and rate decimals from SKU CODE lines', () => {
+    const lines = [
+      'PRODUCT NAME QUANTITY SKU CODE: EL_1138  9.32   0.00',
+      'COLOR GOLD , PACK PACK OF 1 1 310.68 310.68 0 310.68 (3.00 (0.00',
+      'ORDER NO.: 68086696287',
+      'SUBORDER NO.: 76763984183',
+      'HSN: 71171100',
+      'SKU CODE: ISR_1241  9.64   0.00',
+      'COLOR GOLD , PACK PACK OF 1 1 321.36 321.36 0 321.36 (3.00 (0.00'
+    ];
+    const items = extractSnapdealItems(lines, 'TOTAL ITEMS 2', 2);
+    assert.equal(items.length, 2);
+    assert.deepEqual(items[0], { sku: 'EL_1138', qty: 1 });
+    assert.deepEqual(items[1], { sku: 'ISR_1241', qty: 1 });
+  });
+
   await t.test('extracts single SKU with quantity > 1 from invoice row', () => {
     const lines = [
       'ITEM DESCRIPTION QTY RATE TOTAL DISC TAXABLE VALUE IGST CESS',
@@ -285,6 +301,45 @@ test('Suite 8: Multi-Item Snapdeal Page Extraction', async (t) => {
     assert.equal(items.length, 1);
     assert.deepEqual(items[0], { sku: 'SVS_1232', qty: 2 });
   });
+
+  await t.test('strips tax/rate decimals from invoice SKU code in single and multi items', () => {
+    const lines = [
+      'PRODUCT NAME QUANTITY SKU CODE: EL_1138  9.32   0.00',
+      'COLOR GOLD , PACK PACK OF 1 1 310.68 310.68 0 310.68',
+      'SKU CODE: ISR_1241  9.64   0.00',
+      'COLOR GOLD , PACK PACK OF 1 1 321.36 321.36 0 321.36'
+    ];
+    const items = extractSnapdealItems(lines, 'TOTAL ITEMS 2', 2);
+    assert.equal(items.length, 2);
+    assert.equal(items[0].sku, 'EL_1138');
+    assert.equal(items[1].sku, 'ISR_1241');
+  });
+
+  await t.test('multi-origin is combined with " + " and multi orders sort last', () => {
+    const originMap = new Map([
+      ['ghumar', 'ghummar'],
+      ['el_1002_a', 'el_1001_red']
+    ]);
+    const lines = [
+      'PRODUCT NAME QUANTITY',
+      'SKU CODE: GHUMAR  9.12   0.00',
+      '1 327.88 327.88',
+      'SKU CODE: EL_1002_A  8.18   0.00',
+      '1 311.82 311.82'
+    ];
+    const items = extractSnapdealItems(lines, 'TOTAL ITEMS 2', 65, originMap);
+    assert.equal(items.length, 2);
+    const itemOrigins = items.map(it => originMap.get(it.sku.toLowerCase()) || 'Unknown Origin');
+    const uniqueOrigins = Array.from(new Set(itemOrigins)).sort((a, b) => a.localeCompare(b));
+    const combinedOrigin = uniqueOrigins.join(' + ');
+    assert.equal(combinedOrigin, 'el_1001_red + ghummar');
+
+    const totalQty = items.reduce((s, it) => s + it.qty, 0);
+    const isCombo = (totalQty > 1 || items.length > 1);
+    assert.equal(isCombo, true);
+    assert.equal(totalQty, 2);
+  });
 });
+
 
 

@@ -45,6 +45,8 @@ export function extractSnapdealItems(lines, pageText = '', pageNum = 1, originMa
       if (match && match[1]) {
         val = match[1].split(/\b(?:COLOR|PACK|ORDER|HSN|SUBORDER|SIZE|QTY|RATE)\b/i)[0];
         val = val.replace(/^[:|,]+|[:|,]+$/g, '').trim();
+        val = val.replace(/\s+\d+\.\d+.*$/, '').trim();
+        val = val.replace(/\s{2,}\d+.*$/, '').trim();
       }
 
       let sku = val;
@@ -248,14 +250,18 @@ export function extractSnapdealQuantity(lines, pageText = '') {
 }
 
 export function extractSnapdealCompany(lines, pageText = '') {
+  const fullTextUpper = (pageText || lines.join(' ')).toUpperCase();
+
   const cleanName = (name) => {
     if (!name) return null;
     let s = name.replace(/^[:|,\-\s]+|[:|,\-\s]+$/g, '').trim();
+    if (/SUBORDER|ORDER|HSN|GSTIN|PRODUCT\s*NAME|PACK\s*OF|^OF\s*\d+/i.test(s)) return null;
     if (!isGenuineCompanyName(s)) return null;
     return normalizeCanonicalCompanyName(s);
   };
 
   // 1. Table row with SELLER and GSTIN:
+  // e.g. "el_1002_b NYALKARAN COSMO  24CPHPD1557F3Z6 1"
   for (const line of lines) {
     const gstinMatch = line.match(/(.+?)\s+([0-9]{2}[A-Z0-9]{13})\b/i);
     if (gstinMatch) {
@@ -314,13 +320,12 @@ export function extractSnapdealCompany(lines, pageText = '') {
     }
   }
 
-  // 5. Fallback: Check pageText for canonical brand indicators
-  const fullTextUpper = (pageText || lines.join(' ')).toUpperCase();
-  if (/CHINTAN\s+LALLUBHAI|DHANKECHA|ZXRIZ|ZXIRZ/i.test(fullTextUpper)) {
-    return 'ZXRIZ';
-  }
-  if (/NORDIC\s+CREATION/i.test(fullTextUpper)) {
+  // 5. Fallback: Check pageText for registered GSTINs and canonical brand indicators
+  if (/24CMFPB9824A1ZI/.test(fullTextUpper) || /NORDIC\s+CREATION/.test(fullTextUpper)) {
     return 'NORDIC CREATION';
+  }
+  if (/24CPHPD1557F3Z6/.test(fullTextUpper) || /CHINTAN\s+LALLUBHAI|DHANKECHA|ZXRIZ|ZXIRZ/.test(fullTextUpper)) {
+    return 'ZXRIZ';
   }
 
   return 'Unknown Company';
